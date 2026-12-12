@@ -1,0 +1,297 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.68in,columnsep=0.22in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+
+\title{\Large\bfseries The 16\,GiB Translation Cliff: Dissecting ATS vs.\ GMMU Reach, 64\,KB/512\,MB Page Regimes, and the Translation Roofline on Grace-Blackwell}
+
+\author{Anonymous Author(s)\\\small Submission to Top-Tier Computer Architecture Conference}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Cache-coherent CPU--GPU interconnects such as NVLink-C2C on NVIDIA Grace-Blackwell (GB300) promise seamless unified virtual memory across hundreds of gigabytes of Grace LPDDR5X and GPU HBM3e via hardware Address Translation Services (ATS). On 64\,KB-page ARM64 Linux servers, however, the OS defaults to 64\,KB base pages (\texttt{THP=madvise}) with all intermediate multi-size hugepages (mTHP, including 2\,MB \texttt{CONT\_PTE}) disabled, leaving a single $8192\times$ page-size jump to 512\,MB PMD hugepages. Using controlled microbenchmarks and end-to-end irregular workloads on a dual-socket Grace ARM64 + quad-GB300 (\texttt{sm\_103}) node, we uncover a razor-sharp \textbf{16.0\,GiB ($2^{18}$ 64\,KB pages) translation reach cliff}. From 2\,GiB to 16.0\,GiB, default 64\,KB ATS sustains 3.60--3.72\,Gops/s (461--476\,GB/s effective 128\,B cache-line bandwidth; 3.84\,Gops/s at 1\,GiB with partial L2 hit), matching full NVLink-C2C read throughput. Crossing 16.0\,GiB by just 1.56\% (16.25\,GiB) drops throughput nearly $2\times$; by 20\,GiB throughput collapses $29\times$ to 0.124\,Gops/s, and by 96\,GiB it collapses \textbf{129$\times$} to 0.0290\,Gops/s (3.71\,GB/s), whereas 512\,MB THP ATS sustains 3.73\,Gops/s (478\,GB/s) flat across 16--96\,GiB.
+
+We isolate the underlying microarchitectural laws: (1)~\texttt{mmap} (ATS), \texttt{cudaHostRegister}, and \texttt{cudaHostAlloc} all share the exact same $2^{18}$-entry (16.0\,GiB at 64\,KB) GPU-side L2 translation cache reach, while differing in post-cliff walk service rate ($\hat{\mu}_{\mathrm{ATS}} = 24.68 \pm 0.39$\,M\,walks/s vs.\ $\hat{\mu}_{\mathrm{GMMU}} = 34.47$\,M\,walks/s, corroborated by multi-point pointer-chase walk latency slopes of 1463\,ns/walk vs.\ 1117\,ns/walk, a $1.31\times$ ratio); (2)~a single SM (1 of 152) already saturates 72\% of full-GPU 64\,KB ATS walk bandwidth; (3)~falsifying our initial shared-SMMU serialization hypothesis, dual same-socket GPUs scale $1.99\times$ linearly in the post-cliff walk-bound regime (zero contention) while suffering $1.80\times$ per-GPU contention on shared Grace LPDDR5X in the data-bound regime; and (4)~we formulate and validate a \textbf{Grace-Blackwell Translation Roofline} (1.27\% MAPE across 20--96\,GiB) whose ridge point at 64\,GiB lies at 13.2\,KB per page visit for warp-cooperative gathers ($\mu_{\mathrm{coop}} \approx 35$\,M/s) and 18.7\,KB for divergent per-thread gathers ($\mu_{\mathrm{div}} = 24.68$\,M/s), trapping DLRM embeddings, GNN node features, and ANN vectors deep in the walk-bound regime even under heavy Zipfian skew ($\alpha=1.15$, 97\% hot-set concentration still suffers $22.7\times$ slowdown due to $3.69\times$ LRU eviction amplification). Finally, we formalize an aggregate-footprint ATS-reach-aware selective promotion policy that recovers \textbf{16.6$\times$--33.9$\times$} end-to-end speedup at 32\,GiB and \textbf{39.0$\times$--171.3$\times$} on DLRM/GraphSAGE at 64\,GiB without the $+63.6\%$ RSS bloat of global \texttt{THP=always}.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Modern AI recommendation, graph analytics, and billion-scale vector retrieval workloads rely on massive irregular tables (tens to hundreds of gigabytes) that exceed or compete with GPU HBM capacity. Coherent heterogeneous superchips---exemplified by NVIDIA's dual-socket Grace ARM64 + quad-GB300 Blackwell Ultra (\texttt{sm\_103}) platform---couple 956\,GiB of Grace LPDDR5X directly to four 284\,GB HBM3e GPUs over high-bandwidth, cache-coherent NVLink-C2C links ($\sim$450--540\,GB/s/dir per socket). Via hardware Address Translation Services (ATS)~\cite{arm2024smmuv3,nvidia2025blackwell}, GPU kernels can directly dereference standard CPU \texttt{malloc}/\texttt{mmap} pointers without explicit \texttt{cudaMemcpy} or demand-page migration.
+
+While prior characterizations of Grace-Hopper (GH200)~\cite{fusco2024gh200} measured sequential bandwidth and explicit migration overhead, little is known about the \emph{address-translation regime boundaries} of coherent unified memory under irregular, high-concurrency GPU gathers on real Blackwell Ultra silicon. Crucially, Grace-Blackwell servers ship with a 64\,KB base-page ARM64 Linux kernel (\texttt{64k} page size) where Transparent Huge Pages (THP) default to \texttt{madvise} and \emph{all} intermediate multi-size THP (mTHP) tiers (256\,KB through 256\,MB, including 2\,MB \texttt{CONT\_PTE}) are disabled by default. Consequently, standard user allocations either use 64\,KB pages or must jump $8192\times$ to 512\,MB PMD-level hugepages.
+
+In this paper, we systematically dissect the virtual-memory translation hierarchy of a dual-Grace, quad-GB300 system through controlled microbenchmarks, falsifiable mechanism-isolation probes, analytical modeling, and end-to-end irregular workloads. Our measurements uncover a stark architectural failure mode: a \textbf{razor-sharp 16.0\,GiB ($2^{18}$ 64\,KB pages) translation reach cliff} that collapses irregular GPU throughput by up to \textbf{129$\times$} on standard 64\,KB allocations---and persists even under \texttt{cudaHostRegister} and \texttt{cudaHostAlloc}.
+
+\textbf{Contributions.} This paper makes five concrete contributions:
+\begin{enumerate}
+  \item \textbf{Empirical Discovery of the 16.0\,GiB ATS/GMMU Reach Cliff:} On real GB300 silicon, we measure a vertical throughput drop beginning at exactly $2^{18} = 262{,}144$ 64\,KB pages (16.0\,GiB): exceeding 16.0\,GiB by just 1.56\% halves throughput, and at 96\,GiB default 64\,KB ATS falls to 0.0290\,Gops/s (3.71\,GB/s), \textbf{129$\times$ slower} than 512\,MB THP ATS (3.73\,Gops/s, 478\,GB/s).
+  \item \textbf{Hardware Mechanism Isolation Across Backing Modes:} By comparing \texttt{mmap} (64\,KB vs.\ 512\,MB ATS), \texttt{cudaHostRegister}, and \texttt{cudaHostAlloc} with verified \texttt{/proc/self/smaps} and \texttt{move\_pages} zero-migration checks, we prove that all 64\,KB host backing paths share the exact same $2^{18}$-entry GPU-side L2 translation cache reach, while differing in post-cliff page-walk service rate ($\hat{\mu}_{\mathrm{ATS}} = 24.68 \pm 0.39$\,M\,walks/s vs.\ $\hat{\mu}_{\mathrm{GMMU}} = 34.47$\,M\,walks/s) and multi-point regressed walk latency (1463\,ns/walk vs.\ 1117\,ns/walk, $1.31\times$). Moreover, just 1 of 152 SMs already saturates 72\% of full-GPU 64\,KB ATS walk bandwidth.
+  \item \textbf{Multi-GPU Regime Inversion (Falsifying Shared-SMMU Serialization):} Contrary to our initial hypothesis that two GPUs sharing one Grace socket (GPU0+GPU1 $\rightarrow$ NUMA~0) would serialize at a shared SMMU walker, post-cliff 64\,KB ATS scales \textbf{1.99$\times$ linearly} across same-socket GPUs with zero contention, while Socket~1 GPUs exhibit an independent $\sim$39\% higher solo walk baseline. Conversely, in the data-bound regime (512\,MB THP or $\le$16\,GiB), same-socket GPUs suffer \textbf{1.80$\times$ per-GPU contention} on Socket~0's 537\,GB/s LPDDR5X ceiling while cross-socket GPUs scale $2.01\times$ to 972\,GB/s.
+  \item \textbf{Grace-Blackwell Translation Roofline Model:} We derive a closed-form two-regime model predicting throughput across working set $W$, page size $P$, and spatial reuse $k$ (contiguous 128\,B lines per page visit) with \textbf{1.27\% MAPE} across 20--96\,GiB. Accounting for warp-cooperative translation coalescing ($\mu_{\mathrm{coop}} \approx 35$\,M/s vs.\ divergent $\mu_{\mathrm{div}} = 24.68$\,M/s), the 64\,GiB ridge point lies at 13.2--18.7\,KB per gather---explaining why 128\,B--1\,KB irregular workloads remain deeply walk-bound even under heavy Zipfian skew ($\alpha=1.15$, 97\% hot-set mass still incurs a $22.7\times$ penalty via $3.69\times$ LRU eviction amplification).
+  \item \textbf{End-to-End Workload Validation \& Aggregate-Aware Selective Promotion:} On 32--64\,GiB Grace-resident DLRM \texttt{EmbeddingBag}, GraphSAGE GNN gather, and ANN vector reranking kernels, selective 512\,MB promotion eliminates the cliff completely, delivering \textbf{16.6$\times$--33.9$\times$} speedup at 32\,GiB and \textbf{39.0$\times$--171.3$\times$} on DLRM/GraphSAGE at 64\,GiB (with 1.00--1.01$\times$ parity at $\le$16\,GiB), while avoiding the $+63.6\%$ RSS bloat of global \texttt{THP=always}.
+\end{enumerate}
+
+\section{Background and Platform Architecture}
+\label{sec:background}
+
+\subsection{Dual-Grace Quad-GB300 Platform Topology}
+All experiments run on an idle production server (\texttt{pod4-gb300-10-tray15}) equipped with dual-socket NVIDIA Grace ARM64 CPUs (144 Neoverse-V2 cores: CPUs 0--71 on Socket~0/NUMA~0, CPUs 72--143 on Socket~1/NUMA~1; 490\,GB LPDDR5X per socket, 956\,GiB total) and four NVIDIA GB300 Blackwell Ultra GPUs (\texttt{sm\_103}, 152 SMs and 129.2\,MB L2 cache per GPU, 284\,GB HBM3e per GPU, full-mesh NV18 NVLink~5). GPU0 and GPU1 attach to Grace Socket~0 (NUMA~0) over NVLink-C2C; GPU2 and GPU3 attach to Socket~1 (NUMA~1). CUDA reports \texttt{pageableMemoryAccess=1}, \texttt{pageableMemoryAccessUsesHostPageTables=1}, and \texttt{concurrentManagedAccess=1}.
+
+\subsection{64 KB ARM64 Kernel and the 8192x Page-Size Gap}
+The host runs Ubuntu Linux \texttt{7.0.0-1025-nvidia-64k} with a 64\,KB base page size (\texttt{getconf PAGESIZE = 65536}) and CUDA 13.2 (\texttt{nvcc} 13.2.78). Inspecting \texttt{/sys/kernel/mm/transparent\_hugepage/} reveals:
+\begin{itemize}
+  \item Global THP is set to \texttt{[madvise]}.
+  \item Only \texttt{hugepages-524288kB} (512\,MB PMD-level THP) is set to \texttt{[inherit]}.
+  \item All 12 intermediate mTHP sizes (256\,KB, 512\,KB, 1\,MB, 2\,MB \texttt{CONT\_PTE}, 4\,MB, \ldots, 256\,MB) are set to \texttt{[never]}.
+\end{itemize}
+Unlike x86-64 Linux (4\,KB $\rightarrow$ 2\,MB THP, a $512\times$ step), Grace-Blackwell's default OS configuration presents an $8192\times$ chasm: standard \texttt{malloc}/\texttt{mmap} receives 64\,KB pages, while opting into \texttt{MADV\_HUGEPAGE} jumps directly to 512\,MB contiguous physical frames.
+
+\subsection{ATS vs.\ GMMU Address Translation Paths}
+When a GB300 SM accesses a Grace LPDDR5X virtual address: (1)~the request first probes per-SM L1 TLBs and the shared GPU L2/hub translation cache (ATC/TLB); (2)~on an L2 miss for a host-page-table-backed address (\texttt{mmap}, \texttt{cudaHostRegister}), the GPU issues an ATS Translation Request over NVLink-C2C to the Grace SMMUv3, which walks the OS radix page table in Grace memory; and (3)~driver-allocated pinned host or HBM memory (\texttt{cudaHostAlloc}, \texttt{cudaMalloc}) can be translated via the GPU's own GMMU page tables.
+
+\section{Experimental Methodology}
+\label{sec:methodology}
+
+To isolate address translation cleanly from cache-line data movement and page migration, we enforce four experimental controls across all microbenchmarks:
+\begin{itemize}
+  \item \textbf{Zero-Migration \& Page-Size Verification:} Every host allocation is aligned to 512\,MB (for THP), explicitly bound to NUMA~0 or NUMA~1 via \texttt{mbind(MPOL\_BIND | MPOL\_MF\_STRICT)}, faulted in parallel across 16 threads, and verified via \texttt{/proc/self/smaps} (\texttt{Rss}, \texttt{AnonHugePages}, \texttt{KernelPageSize}) and \texttt{move\_pages()} both \emph{before and after} kernel execution. In every run, 64/64 sampled pages remained strictly on their bound Grace NUMA node (0\% migration to HBM3e).
+  \item \textbf{Identical Cache-Line Footprint Control:} Our random-page gather kernel generates uniform random 64\,KB page indices via modulo-free \texttt{splitmix64} + \texttt{\_\_umul64hi} and selects a random 128\,B cache line within each page using \texttt{ld.global.cg.u64} (L1-bypass). For $W \ge 4$\,GiB ($>30\times$ larger than the 129.2\,MB GPU L2 cache; at $W=1$\,GiB, $\sim$12.6\% of lines hit L2, slightly elevating 1\,GiB throughput), 512\,MB THP buffers generate the exact same L2-miss traffic with $8192\times$ fewer TLB entries, serving as a zero-TLB-miss hardware control.
+  \item \textbf{Boost-Clock Locking \& Steady-State Multi-GPU Overlap:} Before timing, every GPU executes a compute warmup kernel to lock SM boost clocks (eliminating the P-state ramp artifact observed in our initial Round~1 pilot). Multi-GPU runs synchronize all threads on a per-repeat atomic barrier so all GPUs overlap 100\% during timed CUDA events. All formal throughput metrics report the median (and IQR) of 5 repeats.
+  \item \textbf{Exclusive Host Verification:} Before every binary launch, an automated precheck verifies zero competing GPU processes (\texttt{nvidia-smi}) and zero running containers.
+\end{itemize}
+
+\section{Microarchitectural Dissection of the 16 GiB Cliff}
+\label{sec:microarch}
+
+\subsection{Razor-Sharp Reach Cliff at \texorpdfstring{$2^{18}$}{2\^{}18} Pages (16.0 GiB)}
+Figure~\ref{fig:cliff}(a) shows random-page gather throughput on GPU0 $\rightarrow$ NUMA~0 from 1\,GiB to 96\,GiB, and Figure~\ref{fig:cliff}(b) zooms into the transition at 256\,MiB granularity (14.0--20.0\,GiB).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig1_cliff_and_model.pdf}
+  \caption{(a) Random-page gather throughput across 1--96\,GiB on GPU0$\rightarrow$NUMA~0 for 64\,KB ATS, 512\,MB THP ATS, \texttt{cudaHostRegister} (64\,KB), and \texttt{cudaHostAlloc} (64\,KB), overlaid with our closed-form analytical model (1.27\% post-cliff MAPE). (b) 256\,MiB-granularity zoom showing the vertical drop starting at exactly 16.0\,GiB ($2^{18}$ 64\,KB pages).}
+  \label{fig:cliff}
+\end{figure*}
+
+From 2\,GiB through exactly 16.0\,GiB ($16{,}384$\,MiB = $262{,}144 = 2^{18}$ 64\,KB pages), default 64\,KB ATS sustains \textbf{3.60--3.72\,Gops/s} (461--476\,GB/s effective 128\,B cache-line bandwidth), saturating NVLink-C2C read throughput. The instant $W$ exceeds 16.0\,GiB, throughput plunges vertically:
+\begin{itemize}
+  \item At \textbf{16.125\,GiB} (+0.78\%): 3.508\,Gops/s (449.0\,GB/s).
+  \item At \textbf{16.25\,GiB} (+1.56\%): \textbf{1.863\,Gops/s} (238.5\,GB/s) --- a $1.94\times$ drop from just 256\,MiB excess.
+  \item At \textbf{16.50\,GiB} (+3.13\%): 0.940\,Gops/s (120.3\,GB/s, $3.85\times$ drop).
+  \item At \textbf{17.00\,GiB} (+6.25\%): 0.437\,Gops/s (55.9\,GB/s, $8.28\times$ drop).
+  \item At \textbf{20.00\,GiB}: \textbf{0.124\,Gops/s} (15.85\,GB/s, \textbf{29.2$\times$ drop}).
+  \item At \textbf{64.00\,GiB}: \textbf{0.0324\,Gops/s} (4.15\,GB/s, \textbf{116$\times$ slower} than 512\,MB THP at 3.762\,Gops/s).
+  \item At \textbf{96.00\,GiB}: \textbf{0.0290\,Gops/s} (3.71\,GB/s, \textbf{129$\times$ slower} than 512\,MB THP at 3.734\,Gops/s).
+\end{itemize}
+In contrast, 512\,MB THP ATS requires only 192 translation entries at 96\,GiB ($<0.08\%$ of capacity) and sustains a flat \textbf{3.73--3.77\,Gops/s} (478--482\,GB/s) across 16--96\,GiB.
+
+\subsection{Backing-Mode Comparison: ATS vs.\ Pinning vs.\ GMMU}
+Table~\ref{tab:modes} compares all five host backing modes (formal Round~3, median of 5 repeats) alongside an HBM3e reference (\texttt{cudaMalloc}) across working sets from 1\,GiB to 64\,GiB, reporting both high-concurrency gather throughput and single-thread dependent pointer-chase latency (\texttt{pchase\_ns}).
+
+\begin{table*}[t]
+\centering
+\caption{Throughput (Gops/s) and Pointer-Chase Latency (ns) Across Host Backing Modes on GPU0$\rightarrow$NUMA~0 (Formal Round~3, Median of 5 Repeats; \texttt{hbm\_gmmu} Reference Shown from Round~1 Pilot).}
+\label{tab:modes}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr|rrrrrr@{}}
+\toprule
+\textbf{Backing Mode} & \multicolumn{6}{c|}{\textbf{Random-Page Gather (Gops/s; $\times 128$ = GB/s)}} & \multicolumn{6}{c}{\textbf{Pointer-Chase Latency (ns/load)}} \\
+ & \textbf{1\,GiB} & \textbf{4\,GiB} & \textbf{16\,GiB} & \textbf{20\,GiB} & \textbf{32\,GiB} & \textbf{64\,GiB} & \textbf{1\,GiB} & \textbf{4\,GiB} & \textbf{16\,GiB} & \textbf{20\,GiB} & \textbf{32\,GiB} & \textbf{64\,GiB} \\
+\midrule
+\texttt{ats\_64k} (default) & 3.837 & 3.703 & 3.599 & \textbf{0.124} & \textbf{0.049} & \textbf{0.032} & 881 & 926 & 1507$^\dagger$ & 1128 & 1593 & \textbf{2033} \\
+\texttt{gmmu\_reg\_64k} & 3.815 & 3.687 & 3.603 & \textbf{0.124} & \textbf{0.049} & \textbf{0.033} & 880 & 928 & 945 & 1151 & 1589 & \textbf{2021} \\
+\texttt{cudaHostAlloc} (64K)$^\ddagger$ & 3.725 & 3.686 & 3.600 & \textbf{0.173} & \textbf{0.069} & --- & 866 & 926 & 948 & 1105 & 1443 & --- \\
+\texttt{ats\_512m} (THP) & 5.086 & 3.864 & 3.745 & 3.746 & 3.752 & \textbf{3.762} & 881 & 887 & 890 & 885 & 895 & \textbf{844} \\
+\texttt{gmmu\_reg\_512m} & 4.940 & 4.381 & 4.266 & 3.769 & 3.774 & \textbf{3.761} & 874 & 885 & 887 & 888 & 889 & \textbf{838} \\
+\texttt{hbm\_gmmu} (HBM3e)$^*$ & 45.34 & 40.77 & 39.25 & --- & --- & 38.26 & 287 & 285 & 368 & --- & --- & 479 \\
+\bottomrule
+\end{tabular}}
+\vspace{2pt}
+\begin{minipage}{\textwidth}\footnotesize
+$^\dagger$Boundary-edge outlier in Exp1B; Exp2B measured 944\,ns at 16\,GiB (matching \texttt{gmmu\_reg\_64k}'s 945\,ns). $^\ddagger$Capped at 32\,GiB to stay within pinned-memory limits. $^*$Round~1 pilot reference (3 repeats for latency).
+\end{minipage}
+\end{table*}
+
+Two key microarchitectural conclusions follow from Table~\ref{tab:modes}:
+\begin{enumerate}
+  \item \textbf{CUDA Pinning Does Not Escape the 16.0\,GiB Cliff:} \texttt{cudaHostRegister} on 64\,KB memory (\texttt{gmmu\_reg\_64k}) tracks \texttt{ats\_64k} to \emph{four significant digits} in microbenchmarks (3.603 $\rightarrow$ 0.1238 $\rightarrow$ 0.0488 $\rightarrow$ 0.0328\,Gops/s), confirming it traverses the same 64\,KB ATS translation path. Even NVIDIA's \texttt{cudaHostAlloc} allocates 64\,KB base pages (\texttt{AnonHugePages=0}) and hits the \emph{exact same 16.0\,GiB cliff}, collapsing $21\times$ at 20\,GiB (0.1725\,Gops/s) and $52\times$ at 32\,GiB (0.0689\,Gops/s). (We capped \texttt{cudaHostAlloc} at 32\,GiB to stay safely within OS/driver pinned-memory limits.)
+  \item \textbf{Shared $2^{18}$-Entry GPU L2 Translation Cache vs.\ Distinct Walkers:} Because all three 64\,KB paths (\texttt{ats\_64k}, \texttt{gmmu\_reg\_64k}, \texttt{cudaHostAlloc}) cliff at the exact same $C_{\mathrm{ATC}} = 2^{18} = 262{,}144$ entries, this capacity belongs to the \textbf{GPU-side L2/hub translation cache}. Post-cliff throughput separates the walkers: \texttt{cudaHostAlloc} sustains $\hat{\mu}_{\mathrm{GMMU}} = 34.47$\,M\,walks/s ($1.40\times$ higher than $\hat{\mu}_{\mathrm{ATS}} = 24.68$\,M\,walks/s). Multi-point linear regression of pointer-chase latency against $p_{\mathrm{miss}} \in \{0, 0.20, 0.50, 0.75\}$ pooled across Exp1B and Exp2B corroborates this independently: \texttt{ats\_64k} exhibits a walk-latency slope of \textbf{1463\,ns/walk} (1389\,ns in Exp2B, 1538\,ns in Exp1B; intercept 866\,ns), whereas \texttt{cudaHostAlloc} exhibits \textbf{1117\,ns/walk} (intercept 884\,ns)---a \textbf{1.31$\times$} latency ratio (and $1.27\times$--$1.39\times$ at matched 32\,GiB) closely tracking the $1.40\times$ throughput ratio. (Table~\ref{tab:modes} also notes a single boundary-edge outlier of 1507\,ns at 16\,GiB for \texttt{ats\_64k} in Exp1B; Exp2B measured 944\,ns at 16\,GiB, matching \texttt{gmmu\_reg\_64k}'s 945\,ns.)
+\end{enumerate}
+
+\subsection{Single-SM Saturation and the Translation Roofline}
+Figure~\ref{fig:roofline}(b) sweeps active thread blocks from 1 block (1 SM, 0.66\% of the GPU) to 608 blocks (all 152 SMs, 4 blocks/SM). At 64\,GiB, 512\,MB THP scales cleanly from 111.4\,GB/s (1 block) to 480\,GB/s by 16 blocks. By contrast, 64\,KB ATS at 64\,GiB already hits \textbf{2.98\,GB/s at 1 single block}---72\% of its 608-block ceiling (4.11\,GB/s)---and exhibits a mid-concurrency thrashing dip to 2.13\,GB/s at 4 blocks. Scaling concurrency $608\times$ across all 152 Blackwell Ultra SMs yields only $1.38\times$ more throughput than a single SM.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig2_translation_roofline.pdf}
+  \caption{(a) Grace-Blackwell Translation Roofline at 64\,GiB (\texttt{exp1d\_spatial\_reuse}): effective bandwidth vs.\ contiguous vector bytes ($128k$\,B) accessed per warp-cooperative page visit, showing exact linear scaling up to the cooperative ridge point $B^*_{\mathrm{coop}} \approx 13.2$\,KB (vs.\ $B^*_{\mathrm{div}} = 18.7$\,KB for divergent per-thread gathers). (b) Active-block concurrency scaling: a single SM saturates 72\% of full-GPU 64\,KB ATS walk bandwidth.}
+  \label{fig:roofline}
+\end{figure*}
+
+\textbf{Analytical Translation Roofline Model.} Generalizing the Roofline model~\cite{williams2009roofline} to address translation, let a kernel access $k$ distinct 128\,B cache lines (a contiguous vector of $B_{\mathrm{vec}} = 128k$ bytes) per random page visit across working set $W$ with page size $P$. Under uniform random page visits, the steady-state L2 translation cache miss probability is
+\begin{equation}
+  p_{\mathrm{miss}}(W, P) = \max\!\left(0,\; 1 - \frac{C_{\mathrm{ATC}} \cdot P}{W}\right),
+  \label{eq:pmiss}
+\end{equation}
+with $C_{\mathrm{ATC}} = 2^{18}$ entries. Effective cache-line bandwidth $B_{\mathrm{eff}}$ (GB/s) is bounded by the minimum of the NVLink-C2C/LPDDR5X data ceiling $B_{\mathrm{data}}$ and the translation-walk ceiling:
+\begin{equation}
+  B_{\mathrm{eff}}(W, P, k) = \min\!\left(B_{\mathrm{data}},\; \frac{128k \cdot \mu_{\mathrm{walk}}}{p_{\mathrm{miss}}(W, P)}\right).
+  \label{eq:roofline}
+\end{equation}
+Across all eight post-cliff working sets in Round~2 ($W \in \{20, 24, 28, 32, 40, 48, 64, 96\}$\,GiB at $k=1$, divergent per-thread gather), the hardware invariant $R_{\mathrm{ops}}(W)\cdot(1 - 16/W) = 24.68 \pm 0.39$\,M\,walks/s holds with \textbf{1.27\% MAPE} (max error 2.60\%; Figure~\ref{fig:cliff}(a)).
+
+Equation~\eqref{eq:roofline} defines a sharp \textbf{translation ridge point}:
+\begin{equation}
+  B^*(W, P) = \frac{B_{\mathrm{data}} \cdot p_{\mathrm{miss}}(W, P)}{\mu_{\mathrm{walk}}}.
+  \label{eq:ridge}
+\end{equation}
+Crucially, $\mu_{\mathrm{walk}}$ depends on \emph{warp-level translation coalescing}: in fully divergent per-thread gathers (\texttt{exp1b}, 32 independent random pages per warp), $\mu_{\mathrm{div}} = 24.68$\,M\,walks/s, predicting $B^*_{\mathrm{div}} = (615 \times 0.75)/0.02468 = \mathbf{18.7\text{\,KB}}$ at 64\,GiB. When all 32 lanes of a warp cooperatively read a contiguous vector from the \emph{same} 64\,KB page (\texttt{exp1d\_spatial\_reuse}, matching warp-level DLRM/GNN/ANN kernels), eliminating intra-warp translation divergence increases the effective walk rate to $\mu_{\mathrm{coop}} \approx 35.0$\,M\,walks/s (40.9\,M/s at $k=1$, settling at $\sim$35\,M/s for $k \in [2, 64]$), shifting the cooperative ridge point to $B^*_{\mathrm{coop}} = (615 \times 0.75)/0.0350 = \mathbf{13.2\text{\,KB}}$. Figure~\ref{fig:roofline}(a) validates Eq.~\eqref{eq:roofline} directly on GB300 silicon (verified 65,536\,MB \texttt{AnonHugePages} for THP vs.\ 0\,MB for 64\,KB): as $B_{\mathrm{vec}}$ doubles from 128\,B to 16\,KB ($k = 1 \to 128$), 64\,KB ATS bandwidth scales linearly (\textbf{6.98 $\to$ 13.54 $\to$ 26.38 $\to$ 43.69 $\to$ 86.71 $\to$ 183.25 $\to$ 361.89 $\to$ 629.52\,GB/s}), crossing over to match 512\,MB THP (607--629\,GB/s) at 16\,KB per gather. Every standard irregular ML vector---DLRM embeddings (128--1024\,B), GNN node features (256--2048\,B), and ANN vectors (128--512\,B)---lies 13$\times$--100$\times$ to the left of $B^*_{\mathrm{coop}}$ and is therefore deeply translation-walk bound.
+
+\section{Multi-GPU Scaling, Cross-Socket NUMA, and Skew}
+\label{sec:multigpu}
+
+\subsection{Multi-GPU Regime Inversion: Falsifying Shared-SMMU Serialization}
+Because GPU0 and GPU1 share Grace Socket~0 (NUMA~0), we initially hypothesized (H1b) that concurrent post-cliff 64\,KB ATS misses from GPU0+GPU1 would serialize at a shared socket SMMU walker, causing super-linear same-socket contention relative to cross-socket GPU0+GPU2. Figure~\ref{fig:multigpu}(a) and Table~\ref{tab:multigpu} \textbf{cleanly falsify H1b and reveal an exact scaling inversion} between the data-bound and walk-bound regimes:
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig3_multi_gpu_and_numa.pdf}
+  \caption{(a) Multi-GPU aggregate scaling normalized to solo GPU0: data-bound 512\,MB THP and pre-cliff 64\,KB ATS contend heavily on Socket~0's 537\,GB/s LPDDR5X ($1.11\times$--$1.15\times$ on 2 same-socket GPUs), whereas post-cliff 64\,KB ATS scales $1.99\times$ linearly with zero same-socket contention. (b) Local (NUMA~0) vs.\ cross-socket (NUMA~1) pointer-chase latency.}
+  \label{fig:multigpu}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Multi-GPU Aggregate Throughput (Gops/s), Per-GPU Rates, and Scaling vs.\ Solo GPU0 at 16\,GiB (Pre-Cliff) and 64\,GiB (Post-Cliff).}
+\label{tab:multigpu}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Config (GPUs $\to$ NUMA)} & \multicolumn{2}{c}{\textbf{64\,KB ATS (Agg.\ Gops/s, Scaling)}} & \multicolumn{2}{c}{\textbf{512\,MB THP ATS (Agg.\ Gops/s, Scaling)}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+ & \textbf{16\,GiB (Pre-Cliff)} & \textbf{64\,GiB (Post-Cliff)} & \textbf{16\,GiB} & \textbf{64\,GiB} \\
+\midrule
+1 GPU: G0$\to$N0 & 3.64 (1.00$\times$) & 0.0324 (1.00$\times$) & 3.88 (1.00$\times$) & 3.77 (1.00$\times$) \\
+2 GPU Same-Skt: G0,G1$\to$N0 & 4.19 (1.15$\times$) & \textbf{0.0644 (1.99$\times$)} & 4.19 (1.08$\times$) & \textbf{4.20 (1.11$\times$)} \\
+2 GPU Cross-Skt: G0$\to$N0,G2$\to$N1 & 7.33 (2.01$\times$) & 0.0756 (2.33$\times$)$^\dagger$ & 7.64 (1.97$\times$) & \textbf{7.59 (2.01$\times$)} \\
+4 GPU Full Tray: G0,1$\to$N0; G2,3$\to$N1 & 8.45 (2.32$\times$) & \textbf{0.1534 (4.73$\times$)$^\dagger$} & 8.38 (2.16$\times$) & 8.41 (2.23$\times$) \\
+\bottomrule
+\end{tabular}}
+\vspace{2pt}
+\begin{minipage}{\textwidth}\footnotesize
+$^\dagger$Per-GPU rates at 64\,GiB are linear ($\sim 1.00\times$ per GPU): Socket~0 GPUs (G0/G1) sustain 0.0320--0.0324\,Gops/s while Socket~1 GPUs (G2/G3) sustain 0.0433--0.0454\,Gops/s ($\sim 39\%$ higher solo walk baseline, not super-linear scaling).
+\end{minipage}
+\end{table*}
+
+\begin{itemize}
+  \item \textbf{Post-Cliff Walk-Bound Regime (64\,GiB, 64\,KB ATS):} Launching GPU0 and GPU1 simultaneously on NUMA~0 produces \textbf{zero contention}: GPU0 maintains 0.0324\,Gops/s ($1.00\times$) and GPU1 achieves 0.0321\,Gops/s (aggregate 0.0644\,Gops/s = \textbf{1.99$\times$ linear scaling}). Across all four GPUs, per-GPU throughput remains completely uncontended (G0: 0.0322, G1: 0.0320, G2: 0.0438, G3: 0.0454\,Gops/s; aggregate 0.1534\,Gops/s). Note that the $4.73\times$ ratio relative to solo GPU0 is \emph{not} super-linear scaling; rather, it reflects $1.00\times$ per-GPU linear scaling combined with a deterministic $\sim$39\% higher solo walk rate on Socket~1 GPUs (G2/G3) across 20, 32, and 64\,GiB---potentially attributable to socket-level SMMU/C2C channel asymmetry or page-table-page NUMA placement (host page tables allocated by the Socket~0 main thread vs.\ Socket~1 fault threads). Crucially, zero same-socket contention on both Socket~0 and Socket~1 proves the walk-rate ceiling is \textbf{per-GPU} (GPU ATS request queue / per-C2C-port SMMU channel), not a socket-wide serialized walker.
+  \item \textbf{Data-Bound Regime (512\,MB THP or $\le$16\,GiB):} Same-socket GPU0+GPU1 immediately saturate Socket~0's 537\,GB/s LPDDR5X ceiling (2.10\,Gops/s per GPU = $1.80\times$ per-GPU slowdown, only $1.11\times$ aggregate gain), whereas cross-socket GPU0+GPU2 scale \textbf{2.01$\times$} linearly to 7.59\,Gops/s (972\,GB/s), and 4 GPUs saturate the full dual-socket 1,077\,GB/s LPDDR5X bandwidth.
+\end{itemize}
+
+\subsection{Cross-Socket NUMA Latency vs.\ Walk Invariance}
+Figure~\ref{fig:multigpu}(b) compares GPU0 accessing local NUMA~0 vs.\ remote NUMA~1. Under 512\,MB THP at 64\,GiB, cross-socket access adds a flat \textbf{395\,ns} hop latency (883\,ns $\to$ 1278\,ns) and reduces bandwidth by 23\% (489 $\to$ 375\,GB/s). Under post-cliff 64\,KB ATS at 64\,GiB, remote NUMA~1 adds a comparable $\sim$439\,ns data hop (1885 $\to$ 2324\,ns) while sustained gather throughput is \textbf{completely invariant} (0.0325 vs.\ 0.0324\,Gops/s), because the process's page tables are walked locally on Socket~0 at 24.7\,M\,walks/s regardless of where the target data pages reside. Consequently, 512\,MB THP yields a $118\times$ speedup on local NUMA~0 and $90.4\times$ on remote NUMA~1.
+
+\subsection{Skew Resistance and LRU Eviction Amplification}
+Real recommender and graph workloads exhibit power-law popularity skew. Figure~\ref{fig:workloads}(a) evaluates exact discrete Zipfian page distributions ($\alpha \in [0.00, 1.15]$) over a 64\,GiB table (1,048,576 scattered 64\,KB pages). Even at $\alpha = 1.00$ (90.4\% of accesses in the hottest 16\,GiB) and $\alpha = 1.15$ (\textbf{97.0\% hot-set concentration}, only 3.0\% cold tail), 64\,KB ATS collapses to 0.0859 and 0.2232\,Gops/s---\textbf{49.2$\times$ and 22.7$\times$ slower} than 512\,MB THP (4.22 and 5.06\,Gops/s). Computing the implied effective miss rate $p_{\mathrm{miss}}^{\mathrm{eff}} = \hat{\mu}_{\mathrm{ATS}} / R_{\mathrm{ops}}$ reveals systematic \textbf{LRU/set-associative eviction amplification} over an ideal static top-$2^{18}$ cache ($p_{\mathrm{tail}}$): $1.02\times$ at $\alpha=0.00$, rising monotonically to \textbf{1.48$\times$} ($\alpha=0.50$), \textbf{1.91$\times$} ($\alpha=0.70$), \textbf{2.38$\times$} ($\alpha=0.85$), \textbf{2.99$\times$} ($\alpha=1.00$), and \textbf{3.69$\times$} ($\alpha=1.15$) as cold-tail walks evict warm ATC entries.
+
+\section{End-to-End Workloads and Selective Promotion}
+\label{sec:workloads}
+
+We evaluate three end-to-end irregular GPU workloads operating on 8--64\,GiB Grace-resident tables (GPU0 $\to$ NUMA~0): (1)~\textbf{DLRM \texttt{EmbeddingBag}}~\cite{naumov2019dlrm} (FP16 256\,B and 1024\,B rows, pooling $L=32$, batch 16,384, Uniform and Zipf $\alpha=0.8$); (2)~\textbf{GraphSAGE GNN Gather}~\cite{hamilton2017graphsage} (FP32 1024\,B/node, fanout 16, 32,768 targets, Uniform and Zipf $\alpha=0.8$); and (3)~\textbf{Billion-Scale ANN Vector Reranking} (FP16 128D = 256\,B vectors, 2,048 queries $\times$ 256 candidates, L2 distance).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig4_zipf_and_workloads.pdf}
+  \caption{(a) Zipfian skew sweep at 64\,GiB: even at $\alpha=1.15$ (97\% hot-set concentration), 64\,KB ATS suffers a $22.7\times$ slowdown due to $3.69\times$ LRU eviction amplification. (b) End-to-end speedup of 512\,MB THP / selective promotion over default 64\,KB ATS across DLRM, GraphSAGE, and ANN workloads at 16, 32, and 64\,GiB.}
+  \label{fig:workloads}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{End-to-End Irregular Workload Latency (ms), Effective Bandwidth (GB/s), and Speedup of 512\,MB THP over Default 64\,KB ATS (GPU0$\to$NUMA~0).}
+\label{tab:workloads}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+\textbf{Workload} & \textbf{Dist.} & \textbf{16\,GiB} & \multicolumn{3}{c}{\textbf{32\,GiB (2$\times$ Cliff)}} & \multicolumn{4}{c}{\textbf{64\,GiB (4$\times$ Cliff)}} \\
+\cmidrule(lr){4-6} \cmidrule(lr){7-10}
+ & & \textbf{Spd.} & \textbf{64K ms} & \textbf{512M ms} & \textbf{Spd.} & \textbf{64K ms (GB/s)} & \textbf{Reg64K ms} & \textbf{512M ms (GB/s)} & \textbf{Spd.} \\
+\midrule
+DLRM 256B & Unif & 1.00$\times$ & 21.72 & 0.646 & \textbf{33.6$\times$} & 32.93 (4.08) & 32.90 & 0.646 (207.7) & \textbf{51.0$\times$} \\
+DLRM 256B & Zipf & 1.01$\times$ & 16.66 & 0.643 & \textbf{25.9$\times$} & 25.20 (5.33) & 25.16 & 0.646 (207.6) & \textbf{39.0$\times$} \\
+DLRM 1KB & Unif & 1.00$\times$ & 86.71 & 2.556 & \textbf{33.9$\times$} & 233.0 (2.30) & 134.0 & 2.555 (210.1) & \textbf{91.2$\times$} \\
+DLRM 1KB & Zipf & 1.00$\times$ & 66.23 & 2.546 & \textbf{26.0$\times$} & 228.6 (2.35) & 102.8 & 2.552 (210.4) & \textbf{89.6$\times$} \\
+GNN 1KB & Unif & 1.00$\times$ & 82.68 & 2.550 & \textbf{32.4$\times$} & 437.2 (1.23) & --- & 2.552 (210.4) & \textbf{171.3$\times$} \\
+GNN 1KB & Zipf & 1.00$\times$ & 61.95 & 2.536 & \textbf{24.4$\times$} & 295.6 (1.82) & --- & 2.544 (211.0) & \textbf{116.2$\times$} \\
+ANN 256B & Unif & 1.00$\times$ & 10.66 & 0.644 & \textbf{16.6$\times$} & 2523 (0.05) & --- & 0.645 (208.2) & \textbf{3914$\times$} \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\textbf{Reconciling End-to-End 1\,KB Behavior with the Roofline.} As shown in Table~\ref{tab:workloads} and Figure~\ref{fig:workloads}(b), every workload runs at 207--215\,GB/s (1.00--1.01$\times$) at 8--16\,GiB under both page sizes, then collapses sharply beyond 16\,GiB: 512\,MB THP achieves \textbf{16.6$\times$--33.9$\times$} speedup at 32\,GiB and \textbf{39.0$\times$--171.3$\times$} on DLRM/GraphSAGE at 64\,GiB. Notably, at 64\,GiB under 64\,KB ATS, DLRM 1\,KB (2.30\,GB/s) and GNN 1\,KB (1.23\,GB/s) achieve \emph{lower} effective bandwidth than DLRM 256\,B (4.08\,GB/s) rather than the $4\times$ gain predicted by \texttt{exp1d} for single-pass contiguous fetches. This arises directly from standard register-tiling loop order in GPU reduction kernels: to keep FP32 accumulators in registers without spilling, \texttt{dlrm\_embedding\_bag} and \texttt{gnn\_sage\_gather} place the feature-dimension loop \emph{outside} the bag/neighbor reduction loop (\texttt{for d ... for l=0..L-1}), causing each warp to fetch only 128\,B per row per pass and \emph{re-traverse} the $L$ random pages 8$\times$ for 1\,KB rows (vs.\ 2$\times$ for 256\,B). Under 64\,GiB ATS, these interleaved 8-pass re-visits across thousands of active warps compound ATC thrashing (dropping bandwidth from 4.08 to 1.23--2.30\,GB/s). Interestingly, pinning with \texttt{cudaHostRegister} (\texttt{Reg64K}) eliminates this secondary thrashing on DLRM 1\,KB (134\,ms vs.\ 233\,ms = $1.74\times$ Unif; 102.8\,ms vs.\ 228.6\,ms = $2.22\times$ Zipf), holding bandwidth at the 128\,B steady-state walk floor (4.01--5.22\,GB/s)---yet still remaining \textbf{40$\times$--52$\times$ slower} than 512\,MB THP. Similarly, on ANN reranking (524,288 concurrent warps), crossing from 32\,GiB ($p_{\mathrm{miss}}=0.50$, 10.66\,ms) to 64\,GiB ($p_{\mathrm{miss}}=0.75$, 2523\,ms) pushes the concurrent walk-request queue past its saturation knee into severe livelock/thrashing, whereas 512\,MB THP stays flat at 0.645\,ms.
+
+\textbf{Aggregate-Aware Selective Promotion Policy.} On 64\,KB ARM64 Linux where THP is 512\,MB, blindly setting \texttt{THP=always} incurs up to 512\,MB internal fragmentation per VMA, and our Round~3 stress testing also revealed silent \texttt{MADV\_HUGEPAGE} fallback to 64\,KB under physical memory fragmentation. Furthermore, checking only a \emph{single} allocation size misses multi-table workloads whose \emph{aggregate} footprint $\sum_i W_i > 16$\,GiB crosses the cliff. We therefore formalize an aggregate-aware allocator policy (Figure~\ref{fig:algo}) and quantify its RSS-bloat vs.\ speedup trade-off in Table~\ref{tab:policy} for a representative mixed-allocation serving process (100 auxiliary 64\,MB tensors = 6.4\,GiB + one 64\,GiB DLRM/GNN table = 70.4\,GiB logical memory).
+
+\begin{figure}[t]
+\centering
+\fbox{\parbox{0.94\columnwidth}{\small
+\textbf{Algorithm 1: ATS-Reach-Aware Selective Promotion Allocator}\\[2pt]
+\textbf{State:} Active GPU-accessible table set $\mathcal{T}$, aggregate footprint $W_{\mathrm{agg}} = \sum_{t \in \mathcal{T}} W_t$; hardware constants $C_{\mathrm{ATC}} = 2^{18}$, $P_{\mathrm{base}} = 64$\,KB, safety threshold $\theta = 0.85 \cdot C_{\mathrm{ATC}} \cdot P_{\mathrm{base}} = 13.6$\,GiB.\\[2pt]
+\textbf{On} \texttt{alloc\_table}($W$, $B_{\mathrm{vec}}$, \texttt{numa\_node}):\\
+1.\ \textbf{if} 2\,MB \texttt{CONT\_PTE} mTHP enabled in \texttt{sysfs} \textbf{and} $W \ge 4$\,MB:\\
+\hspace*{1.2em}allocate 2\,MB-aligned \texttt{mmap} + \texttt{MADV\_HUGEPAGE} (reach = 512\,GiB).\\
+2.\ \textbf{else if} $(W_{\mathrm{agg}} + W > \theta)$ \textbf{and} $(B_{\mathrm{vec}} < B^*(W_{\mathrm{agg}}+W, P_{\mathrm{base}}))$:\\
+\hspace*{1.2em}promote largest unpromoted tables $t \in \mathcal{T} \cup \{\text{new}\}$ (with $W_t \ge 512$\,MB)\\
+\hspace*{1.2em}using 512\,MB-aligned \texttt{mmap} + \texttt{MADV\_HUGEPAGE} + \texttt{mbind(numa\_node)};\\
+\hspace*{1.2em}verify \texttt{AnonHugePages} $\ge 0.95 W_t$ in \texttt{/proc/self/smaps} (warn/fallback).\\
+3.\ \textbf{else}: allocate standard 64\,KB \texttt{mmap} + \texttt{MADV\_NOHUGEPAGE} (0\% bloat).
+}}
+\caption{Aggregate-footprint ATS-reach-aware selective promotion policy.}
+\label{fig:algo}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{RSS Bloat vs.\ 64\,GiB Workload Speedup on Mixed-Size Serving (100$\times$64\,MB Aux.\ Tensors + 1$\times$64\,GiB Table = 70.4\,GiB Logical).}
+\label{tab:policy}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Page Policy} & \textbf{Total RSS} & \textbf{RSS Bloat} & \textbf{DLRM/GNN Spd.} \\
+\midrule
+Default 64\,KB (\texttt{madvise}) & 70.4\,GiB & 0.0\% & 1.0$\times$ (cliff) \\
+Global \texttt{THP=always} (512M) & 115.2\,GiB & +63.6\% & 51$\times$--171$\times$ \\
+\textbf{Selective 512\,MB (Alg.\ 1)} & \textbf{70.4\,GiB} & \textbf{0.0\%} & \textbf{51$\times$--171$\times$} \\
+2\,MB \texttt{CONT\_PTE} mTHP$^\dagger$ & 70.4\,GiB & $<$0.3\% & 51$\times$--171$\times$$^\dagger$ \\
+\bottomrule
+\end{tabular}}
+\vspace{2pt}
+\begin{minipage}{\columnwidth}\footnotesize
+$^\dagger$Projected from $32\times$ reach expansion (512\,GiB) when enabled via root \texttt{sysfs}.
+\end{minipage}
+\end{table}
+
+\section{Related Work and Threats to Validity}
+\label{sec:related}
+
+\textbf{GPU Virtual Memory \& TLB Architecture.} Pichai et al.~\cite{pichai2014asplos} and Power et al.~\cite{power2014hpca} established foundational GPU MMU/TLB designs for unified virtual memory. Vesely et al.~\cite{vesely2016ispass}, Mosaic~\cite{ausavarungnirun2017mosaic}, MASK~\cite{ausavarungnirun2018mask}, Valkyrie~\cite{shin2018valkyrie}, and DWS~\cite{pratheek2021dws} studied multi-page-size coalescing, TLB thrashing, and page-walk scheduling on simulated discrete GPUs with 4\,KB/2\,MB x86 pages. Our work is the first to expose the 16.0\,GiB ($2^{18}$-entry) ATS/GMMU reach cliff, 64\,KB-to-512\,MB OS page-size chasm, and per-GPU walk scaling on real Grace-Blackwell silicon.
+
+\textbf{Grace-Hopper / Grace-Blackwell Characterization.} Fusco et al.~\cite{fusco2024gh200} characterized sequential NVLink-C2C bandwidth and page migration on GH200. Our study is orthogonal: we hold data strictly resident in Grace LPDDR5X (0\% migration) and isolate random-access address translation cliffs, backing-mode walk rates, and multi-GPU regime inversions on quad-GB300.
+
+\textbf{Limitations \& Scope.} (1)~Our measurements reflect one dual-Grace quad-GB300 node running Linux \texttt{7.0.0-1025-nvidia-64k} and CUDA 13.2; exact $C_{\mathrm{ATC}}$ and $\mu_{\mathrm{walk}}$ constants may vary across future drivers or architectures. (2)~Modifying kernel-wide \texttt{sysfs} mTHP settings (2\,MB \texttt{CONT\_PTE}) requires root privileges unavailable in our unprivileged user session; evaluating 2\,MB mTHP vs.\ 512\,MB THP fragmentation directly on silicon is a high-value next step. (3)~The $3914\times$ ANN gap at 64\,GiB reflects extreme concurrency (524K warps) entering walk-queue thrashing and may be partially mitigated by warp throttling, whereas our DLRM/GNN speedups (39$\times$--171$\times$) reflect standard batch sizes.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Coherent unified memory on Grace-Blackwell removes explicit data copies, but exposes a hidden \textbf{16.0\,GiB ($2^{18}$-entry) translation reach cliff} on 64\,KB-page ARM64 Linux that degrades irregular GPU workloads by 16.6$\times$--33.9$\times$ at 32\,GiB and 39.0$\times$--171.3$\times$ on DLRM/GraphSAGE at 64\,GiB (and up to 129$\times$ in microbenchmarks), unaffected by \texttt{cudaHostRegister} or \texttt{cudaHostAlloc}. Our silicon dissection, Translation Roofline model (1.27\% MAPE), multi-GPU scaling inversion findings, and aggregate-aware selective promotion rule provide concrete architectural and runtime guidance for deploying large-scale irregular AI and analytics workloads on Grace-Blackwell systems.
+
+\bibliographystyle{abbrv}
+\bibliography{references}
+\end{document}

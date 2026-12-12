@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 256" role="img" aria-labelledby="title">
+<title id="title">Random gather throughput falls from 3.6162 to 1.8629 billion operations per second as the working set grows from 16 to 16.25 GiB</title>
+<rect width="1000" height="256" rx="18" fill="#0c1b30"/>
+<g font-family="Arial, sans-serif" fill="#f0f6ff">
+<text x="36" y="43" font-size="15" fill="#65e0cc" letter-spacing="2">GRACE–BLACKWELL   /   GB300</text>
+<text x="34" y="101" font-weight="700" font-size="42">The 16 GiB</text>
+<text x="34" y="149" font-weight="700" font-size="42">Translation Cliff</text>
+<text x="36" y="210" font-size="19" fill="#b1c7df">64 KiB pages  ·  Random gather</text>
+<g transform="translate(485 0)">
+<text x="0" y="43" font-size="15" letter-spacing="2" fill="#b1c7df">THROUGHPUT   /   GOPS PER SECOND</text>
+<g font-size="17">
+<text y="87">16 GiB</text><text y="136">16.125 GiB</text><text y="185">16.25 GiB</text>
+<rect x="110" y="67" width="289.3" height="25" rx="4" fill="#65e0cc"/>
+<rect x="110" y="116" width="280.6" height="25" rx="4" fill="#65e0cc"/>
+<rect x="110" y="165" width="149" height="25" rx="4" fill="#ffa06e"/>
+<text x="411" y="87">3.62</text><text x="403" y="136">3.51</text><text x="271" y="185">1.86</text>
+</g><text x="0" y="228" font-size="15" fill="#b1c7df">Exp 1A   ·   GPU 0 to local Grace memory   ·   Median</text>
+</g></g></svg>
