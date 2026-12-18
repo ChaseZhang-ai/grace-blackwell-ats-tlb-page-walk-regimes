@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="366" viewBox="0 0 920 366" role="img" font-family="Arial, Helvetica, sans-serif">
+<title>At 96 GiB, huge pages sustain 129× the throughput · Random reads   /   GPU 0 to NUMA node 0   /   Gops/s   /   Higher is better</title>
+<rect x="0" y="0" width="920" height="366" rx="16" fill="#f1f5fa"/>
+<text x="30" y="40" font-size="25" font-weight="700" text-anchor="start" fill="#15273e">At 96 GiB, huge pages sustain 129× the throughput</text>
+<text x="30" y="70" font-size="18" font-weight="400" text-anchor="start" fill="#455d74">Random reads   /   GPU 0 to NUMA node 0   /   Gops/s   /   Higher is better</text>
+<rect x="32" y="93" width="22" height="10" rx="3" fill="#677f9e"/>
+<text x="64" y="105" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">64 KiB base pages</text>
+<rect x="425" y="93" width="22" height="10" rx="3" fill="#006d9c"/>
+<text x="457" y="105" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">512 MiB huge pages</text>
+<text x="30" y="151" font-size="18" font-weight="700" text-anchor="start" fill="#15273e">16 GiB</text>
+<rect x="214" y="130" width="467.477" height="13" rx="2" fill="#677f9e"/>
+<text x="691.477" y="143" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">3.6341</text>
+<rect x="214" y="151" width="550.345" height="13" rx="2" fill="#006d9c"/>
+<text x="774.345" y="164" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">4.2783</text>
+<text x="30" y="206" font-size="18" font-weight="700" text-anchor="start" fill="#15273e">32 GiB</text>
+<rect x="214" y="185" width="6.3675" height="13" rx="2" fill="#677f9e"/>
+<text x="230.368" y="198" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">0.0495</text>
+<rect x="214" y="206" width="484.432" height="13" rx="2" fill="#006d9c"/>
+<text x="708.432" y="219" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">3.7659</text>
+<text x="30" y="261" font-size="18" font-weight="700" text-anchor="start" fill="#15273e">64 GiB</text>
+<rect x="214" y="240" width="4.16782" height="13" rx="2" fill="#677f9e"/>
+<text x="228.168" y="253" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">0.0324</text>
+<rect x="214" y="261" width="483.943" height="13" rx="2" fill="#006d9c"/>
+<text x="707.943" y="274" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">3.7621</text>
+<text x="30" y="316" font-size="18" font-weight="700" text-anchor="start" fill="#15273e">96 GiB</text>
+<rect x="214" y="295" width="3.73045" height="13" rx="2" fill="#677f9e"/>
+<text x="227.73" y="308" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">0.0290</text>
+<rect x="214" y="316" width="480.315" height="13" rx="2" fill="#006d9c"/>
+<text x="704.315" y="329" font-size="17" font-weight="700" text-anchor="start" fill="#15273e">3.7339</text>
+</svg>
